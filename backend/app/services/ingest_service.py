@@ -1,4 +1,5 @@
 import os
+from io import BytesIO
 from typing import List
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from qdrant_client import QdrantClient
@@ -20,6 +21,74 @@ def chunk_text(text: str) -> List[str]:
         chunk_overlap=200,
     )
     return splitter.split_text(text)
+
+
+def ocr_pdf_bytes(file_bytes: bytes) -> str:
+    try:
+        import pypdfium2 as pdfium
+        import pytesseract
+    except ImportError as err:
+        raise RuntimeError('OCR support requires pypdfium2, pytesseract, and Pillow. Install backend/requirements.txt again.') from err
+
+    text_parts = []
+    try:
+        pdf = pdfium.PdfDocument(BytesIO(file_bytes))
+        for page_num in range(len(pdf)):
+            page = pdf.get_page(page_num)
+            try:
+                pil_image = page.render_topil(scale=2)
+                page_text = pytesseract.image_to_string(pil_image)
+                if page_text:
+                    text_parts.append(page_text.strip())
+            finally:
+                page.close()
+    except pytesseract.TesseractNotFoundError as err:
+        raise RuntimeError('Tesseract OCR binary not found. Install tesseract-ocr on your system for scanned PDF support.') from err
+    except Exception as err:
+        raise RuntimeError(f'Unable to OCR PDF: {err}') from err
+
+    return '\n\n'.join(text_parts).strip()
+
+
+def parse_uploaded_file(file) -> str:
+    file_bytes = file.file.read()
+    filename = (getattr(file, 'filename', None) or '').lower()
+    content_type = getattr(file, 'content_type', '').lower()
+
+    if filename.endswith('.pdf') or content_type == 'application/pdf':
+        try:
+            from PyPDF2 import PdfReader
+        except ImportError as err:
+            raise RuntimeError('PDF support requires PyPDF2. Install backend/requirements.txt again.') from err
+
+        try:
+            reader = PdfReader(BytesIO(file_bytes))
+            pages = []
+            for page in reader.pages:
+                page_text = page.extract_text() or ''
+                pages.append(page_text)
+            text = '\n\n'.join(page_text for page_text in pages if page_text).strip()
+        except Exception as err:
+            raise RuntimeError(f'Unable to extract text from PDF: {err}') from err
+
+        if not text:
+            text = ocr_pdf_bytes(file_bytes)
+            if text:
+                text = text.strip()
+    else:
+        try:
+            text = file_bytes.decode('utf-8')
+        except UnicodeDecodeError:
+            try:
+                text = file_bytes.decode('latin-1')
+            except UnicodeDecodeError as err:
+                raise RuntimeError('Unable to decode uploaded file. Please upload plain text, markdown, or PDF.') from err
+        text = text.strip()
+
+    if not text:
+        raise RuntimeError('Uploaded file contained no text.')
+
+    return text
 
 
 def ingest_document(title: str, content: str, metadata: dict = None):
